@@ -1,0 +1,44 @@
+# Example server-side Atlantis configuration
+# This would be used if you control the Atlantis server
+# Place this as repos.yaml in your Atlantis server config directory
+
+repos:
+- id: github.com/overmindtech/atlantis-example
+  post_workflow_hooks:
+    - run: |
+        # Run the Overmind integration script
+        ./scripts/overmind-integration.sh
+
+# Alternative: Inline configuration
+- id: github.com/overmindtech/.*
+  post_workflow_hooks:
+    - run: |
+        # Only run for successful plans
+        if [ "$ATLANTIS_PLAN_EXIT_CODE" != "0" ]; then
+          echo "Plan failed, skipping Overmind analysis"
+          exit 0
+        fi
+        
+        # Check for plan file
+        if [ ! -f "$PLANFILE" ]; then
+          echo "No plan file found, skipping Overmind analysis"
+          exit 0
+        fi
+        
+        # Convert plan to JSON
+        terraform show -json $PLANFILE > tfplan.json
+        
+        # Build tags
+        TAGS="atlantis=true,repo=$REPO_NAME,workspace=$WORKSPACE"
+        if [ ! -z "$ATLANTIS_TERRAFORM_TARGET" ]; then
+          TAGS="$TAGS,target=$ATLANTIS_TERRAFORM_TARGET"
+        fi
+        
+        # Submit to Overmind
+        overmind changes submit-plan tfplan.json \
+          --ticket-link "$PULL_REQUEST_URL" \
+          --tags "$TAGS"
+        
+        # Post results
+        overmind changes get-change --format markdown | \
+          gh pr comment $PULL_NUM --body-file -

@@ -1,0 +1,74 @@
+version: 3
+projects:
+- name: overmind-example
+  dir: .
+  workflow: overmind-tracked
+
+workflows:
+  overmind-tracked:
+    plan:
+      steps:
+      - init
+      - plan
+      - run: |
+          # Submit plan to Overmind and save change ID for apply phase
+          echo "Submitting plan to Overmind..."
+          terraform show -json $PLANFILE | \
+          overmind changes submit-plan - \
+            --ticket-link "$PULL_REQUEST_URL" \
+            --tags "atlantis=true,repo=$BASE_REPO_NAME,workspace=$WORKSPACE" \
+            --format json > .overmind-response.json
+          
+          # Extract and save change ID
+          CHANGE_ID=$(cat .overmind-response.json | grep -o '"uuid":"[^"]*"' | head -1 | cut -d'"' -f4)
+          echo "$CHANGE_ID" > .overmind-change-id
+          
+          echo "✅ Plan submitted to Overmind"
+          echo "Change ID: $CHANGE_ID"
+          echo "View at: https://app.overmind.tech/changes/$CHANGE_ID/blast-radius"
+    
+    apply:
+      steps:
+      - run: |
+          # Mark change as starting in Overmind
+          if [ -f .overmind-change-id ]; then
+            CHANGE_ID=$(cat .overmind-change-id)
+            echo "🚀 Starting change: $CHANGE_ID"
+            overmind changes start-change --uuid "$CHANGE_ID" || echo "Warning: Could not mark change as started"
+          fi
+      - apply
+      - run: |
+          # Mark change as complete and get final validation
+          if [ -f .overmind-change-id ]; then
+            CHANGE_ID=$(cat .overmind-change-id)
+            echo "✅ Marking change as complete: $CHANGE_ID"
+            overmind changes end-change --uuid "$CHANGE_ID" || echo "Warning: Could not mark change as complete"
+            
+            # Get final change summary
+            echo ""
+            echo "📊 Final Change Summary:"
+            overmind changes get-change --uuid "$CHANGE_ID" --format markdown || echo "Could not retrieve change summary"
+            
+            # Cleanup
+            rm -f .overmind-change-id .overmind-response.json
+          fi
+
+# Post-workflow hooks for repositories without custom workflows
+repos:
+- id: /.*/
+  post_workflow_hooks:
+    - run: |
+        #!/bin/bash
+        # Only run for successful plans that don't use custom workflows
+        if [ "$COMMAND_NAME" = "plan" ] && [ -f "$PLANFILE" ] && [ ! -f .overmind-change-id ]; then
+          echo "=== Overmind Integration Hook ==="
+          
+          # Convert plan to JSON and submit to Overmind
+          terraform show -json "$PLANFILE" | \
+          overmind changes submit-plan - \
+            --ticket-link "${PULL_REQUEST_URL:-https://github.com/$BASE_REPO_OWNER/$BASE_REPO_NAME/pull/$PULL_NUM}" \
+            --tags "atlantis=true,repo=$BASE_REPO_NAME" || echo "Warning: Overmind submission failed"
+          
+          echo "=== Overmind Hook Complete ==="
+        fi
+

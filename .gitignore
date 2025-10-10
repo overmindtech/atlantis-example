@@ -1,0 +1,26 @@
+# Terraform
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+.terraform/
+.terraform.lock.hcl
+
+# Terraform JSON plans
+*.tfplan.json
+*-plan.json
+
+# Environment files
+.env
+
+# Test outputs
+test-output-*.txt
+
+# macOS
+.DS_Store
+
+# Logs
+*.log
+
+# Docker
+docker-compose.override.yml
