@@ -19,7 +19,7 @@ This integration adds automated blast radius analysis and complete lifecycle tra
 
 - Atlantis server (self-hosted or cloud)
 - Overmind account ([sign up](https://app.overmind.tech))
-- Terraform 0.12 or later
+- Terraform 0.12 or later.
 
 ### Setup
 
