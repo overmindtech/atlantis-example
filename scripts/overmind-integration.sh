@@ -1,4 +1,7 @@
 #!/bin/bash
+# Overmind Integration Hook for Atlantis
+# This script submits Terraform plans to Overmind for blast radius analysis
+
 set -e
 
 # Debug logging
@@ -7,12 +10,11 @@ exec 2>&1
 echo "=== Overmind Hook Started: $(date) ==="
 echo "PLANFILE: $PLANFILE"
 echo "PULL_REQUEST_URL: $PULL_REQUEST_URL"
-echo "REPO_NAME: $REPO_NAME"
+echo "BASE_REPO_NAME: $BASE_REPO_NAME"
 echo "WORKSPACE: $WORKSPACE"
-echo "ATLANTIS_PLAN_EXIT_CODE: $ATLANTIS_PLAN_EXIT_CODE"
 
 # Only run for successful plans
-if [ "$ATLANTIS_PLAN_EXIT_CODE" != "0" ]; then
+if [ "${ATLANTIS_PLAN_EXIT_CODE:-0}" != "0" ]; then
   echo "Plan failed, skipping Overmind analysis"
   exit 0
 fi
@@ -23,51 +25,48 @@ if [ ! -f "$PLANFILE" ]; then
   exit 0
 fi
 
-# Convert plan to JSON
-echo "Converting plan to JSON..."
-terraform show -json $PLANFILE > tfplan.json
-
 # Build tags including workspace and target info
-TAGS="atlantis=true,repo=$REPO_NAME,workspace=$WORKSPACE"
-if [ ! -z "$ATLANTIS_TERRAFORM_TARGET" ]; then
+TAGS="atlantis=true,repo=${BASE_REPO_NAME:-$REPO_NAME},workspace=${WORKSPACE:-default}"
+if [ -n "$ATLANTIS_TERRAFORM_TARGET" ]; then
   TAGS="$TAGS,target=$ATLANTIS_TERRAFORM_TARGET"
   echo "Targeted plan detected: $ATLANTIS_TERRAFORM_TARGET"
 fi
 
-# Submit to Overmind
+# Convert plan to JSON (CLI requires a file, not stdin)
+echo "Converting plan to JSON..."
+terraform show -json "$PLANFILE" > .overmind-plan.json
+
+# Submit to Overmind and capture output
 echo "Submitting plan to Overmind..."
-overmind changes submit-plan tfplan.json \
+OUTPUT=$(overmind changes submit-plan .overmind-plan.json \
   --ticket-link "$PULL_REQUEST_URL" \
-  --tags "$TAGS"
+  --tags "$TAGS" \
+  2>&1)
 
-# Retrieve and format results
-echo "Retrieving Overmind analysis..."
-overmind changes get-change --format markdown > overmind-results.md
+# Clean up temp file
+rm -f .overmind-plan.json
 
-# Post results based on VCS type
-echo "Posting results to VCS..."
-case "$VCS_TYPE" in
-  github)
-    if command -v gh &> /dev/null; then
-      gh pr comment $PULL_NUM --body-file overmind-results.md
-      echo "Posted results to GitHub PR #$PULL_NUM"
-    else
-      echo "GitHub CLI not found, skipping PR comment"
-      cat overmind-results.md
-    fi
-    ;;
-  gitlab)
-    echo "GitLab integration not implemented yet"
-    cat overmind-results.md
-    ;;
-  bitbucket)
-    echo "Bitbucket integration not implemented yet"
-    cat overmind-results.md
-    ;;
-  *)
-    echo "Unknown VCS type: $VCS_TYPE"
-    cat overmind-results.md
-    ;;
-esac
+# Extract the clean URL (CLI prints it on its own line starting with https://)
+CHANGE_URL=$(echo "$OUTPUT" | grep '^https://' | tail -1)
+
+if [ -z "$CHANGE_URL" ]; then
+  echo "⚠️  Warning: No URL captured from Overmind submit-plan"
+  echo "Output was: $OUTPUT"
+  exit 0
+fi
+
+echo "✅ Plan submitted to Overmind"
+echo "View at: $CHANGE_URL"
+
+# Extract UUID from the URL for lifecycle tracking
+CHANGE_ID=$(echo "$CHANGE_URL" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+
+if [ -n "$CHANGE_ID" ]; then
+  echo "Change ID: $CHANGE_ID"
+  echo "$CHANGE_ID" > .overmind-change-id
+  echo "Change ID saved for apply phase lifecycle tracking"
+else
+  echo "⚠️  Could not extract Change ID from URL - lifecycle tracking unavailable"
+fi
 
 echo "=== Overmind Hook Completed: $(date) ==="

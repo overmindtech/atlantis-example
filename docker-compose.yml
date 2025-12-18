@@ -1,6 +1,8 @@
 services:
   atlantis:
-    image: ghcr.io/runatlantis/atlantis:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
     ports:
       - "4141:4141"
     environment:
@@ -9,17 +11,10 @@ services:
       - ATLANTIS_GH_TOKEN=${GITHUB_TOKEN}
       - ATLANTIS_GH_WEBHOOK_SECRET=${WEBHOOK_SECRET}
       - ATLANTIS_PORT=4141
-      - ATLANTIS_ATLANTIS_URL=${ATLANTIS_URL}
+      - ATLANTIS_ATLANTIS_URL=${ATLANTIS_URL:-http://localhost:4141}
       - ATLANTIS_LOG_LEVEL=debug
-      - ATLANTIS_REPO_CONFIG_JSON=${REPO_CONFIG}
-      # AWS credentials for Terraform
-      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
-      - AWS_DEFAULT_REGION=eu-west-1
       # Overmind API key
       - OVM_API_KEY=${OVM_API_KEY}
     volumes:
-      - ~/.aws:/home/atlantis/.aws:ro
-      - ./scripts:/scripts
+      - ./scripts:/scripts:ro
     command: server
-

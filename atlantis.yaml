@@ -11,21 +11,36 @@ workflows:
       - init
       - plan
       - run: |
-          # Submit plan to Overmind and save change ID for apply phase
+          # Submit plan to Overmind and capture the change URL
           echo "Submitting plan to Overmind..."
-          terraform show -json $PLANFILE | \
-          overmind changes submit-plan - \
+          
+          # Convert plan to JSON (CLI requires a file, not stdin)
+          terraform show -json $PLANFILE > .overmind-plan.json
+          
+          # Submit and capture output (CLI prints clean URL on last line)
+          OUTPUT=$(overmind changes submit-plan .overmind-plan.json \
             --ticket-link "$PULL_REQUEST_URL" \
             --tags "atlantis=true,repo=$BASE_REPO_NAME,workspace=$WORKSPACE" \
-            --format json > .overmind-response.json
+            2>&1)
           
-          # Extract and save change ID
-          CHANGE_ID=$(cat .overmind-response.json | grep -o '"uuid":"[^"]*"' | head -1 | cut -d'"' -f4)
-          echo "$CHANGE_ID" > .overmind-change-id
+          # Clean up temp file
+          rm -f .overmind-plan.json
           
-          echo "✅ Plan submitted to Overmind"
-          echo "Change ID: $CHANGE_ID"
-          echo "View at: https://app.overmind.tech/changes/$CHANGE_ID/blast-radius"
+          # Extract the clean URL (printed on its own line starting with https://)
+          CHANGE_URL=$(echo "$OUTPUT" | grep '^https://' | tail -1)
+          
+          # Extract UUID from the URL (format: .../changes/{uuid}/blast-radius)
+          CHANGE_ID=$(echo "$CHANGE_URL" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+          
+          if [ -z "$CHANGE_ID" ]; then
+            echo "⚠️  Warning: Could not extract Change ID"
+            echo "Plan may have been submitted - check Overmind dashboard"
+          else
+            echo "$CHANGE_ID" > .overmind-change-id
+            echo "✅ Plan submitted to Overmind"
+            echo "Change ID: $CHANGE_ID"
+            echo "View at: $CHANGE_URL"
+          fi
     
     apply:
       steps:
@@ -34,7 +49,10 @@ workflows:
           if [ -f .overmind-change-id ]; then
             CHANGE_ID=$(cat .overmind-change-id)
             echo "🚀 Starting change: $CHANGE_ID"
-            overmind changes start-change --uuid "$CHANGE_ID" || echo "Warning: Could not mark change as started"
+            overmind changes start-change --uuid "$CHANGE_ID" || \
+              echo "⚠️  Warning: Could not mark change as started"
+          else
+            echo "⚠️  No Change ID found - skipping lifecycle tracking"
           fi
       - apply
       - run: |
@@ -42,15 +60,17 @@ workflows:
           if [ -f .overmind-change-id ]; then
             CHANGE_ID=$(cat .overmind-change-id)
             echo "✅ Marking change as complete: $CHANGE_ID"
-            overmind changes end-change --uuid "$CHANGE_ID" || echo "Warning: Could not mark change as complete"
+            overmind changes end-change --uuid "$CHANGE_ID" || \
+              echo "⚠️  Warning: Could not mark change as complete"
             
             # Get final change summary
             echo ""
             echo "📊 Final Change Summary:"
-            overmind changes get-change --uuid "$CHANGE_ID" --format markdown || echo "Could not retrieve change summary"
+            overmind changes get-change --uuid "$CHANGE_ID" --format markdown || \
+              echo "⚠️  Could not retrieve change summary"
             
             # Cleanup
-            rm -f .overmind-change-id .overmind-response.json
+            rm -f .overmind-change-id
           fi
 
 # Post-workflow hooks for repositories without custom workflows
@@ -63,12 +83,27 @@ repos:
         if [ "$COMMAND_NAME" = "plan" ] && [ -f "$PLANFILE" ] && [ ! -f .overmind-change-id ]; then
           echo "=== Overmind Integration Hook ==="
           
-          # Convert plan to JSON and submit to Overmind
-          terraform show -json "$PLANFILE" | \
-          overmind changes submit-plan - \
+          # Convert plan to JSON (CLI requires a file, not stdin)
+          terraform show -json "$PLANFILE" > .overmind-plan.json
+          
+          # Submit and capture output
+          OUTPUT=$(overmind changes submit-plan .overmind-plan.json \
             --ticket-link "${PULL_REQUEST_URL:-https://github.com/$BASE_REPO_OWNER/$BASE_REPO_NAME/pull/$PULL_NUM}" \
-            --tags "atlantis=true,repo=$BASE_REPO_NAME" || echo "Warning: Overmind submission failed"
+            --tags "atlantis=true,repo=$BASE_REPO_NAME" \
+            2>&1)
+          
+          # Clean up temp file
+          rm -f .overmind-plan.json
+          
+          # Extract the clean URL
+          CHANGE_URL=$(echo "$OUTPUT" | grep '^https://' | tail -1)
+          
+          if [ -n "$CHANGE_URL" ]; then
+            echo "✅ Plan submitted to Overmind"
+            echo "View at: $CHANGE_URL"
+          else
+            echo "⚠️  Warning: Overmind submission may have failed"
+          fi
           
           echo "=== Overmind Hook Complete ==="
         fi
-

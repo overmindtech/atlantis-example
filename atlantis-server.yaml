@@ -14,7 +14,7 @@ repos:
   post_workflow_hooks:
     - run: |
         # Only run for successful plans
-        if [ "$ATLANTIS_PLAN_EXIT_CODE" != "0" ]; then
+        if [ "${ATLANTIS_PLAN_EXIT_CODE:-0}" != "0" ]; then
           echo "Plan failed, skipping Overmind analysis"
           exit 0
         fi
@@ -25,20 +25,36 @@ repos:
           exit 0
         fi
         
-        # Convert plan to JSON
-        terraform show -json $PLANFILE > tfplan.json
-        
         # Build tags
-        TAGS="atlantis=true,repo=$REPO_NAME,workspace=$WORKSPACE"
-        if [ ! -z "$ATLANTIS_TERRAFORM_TARGET" ]; then
+        TAGS="atlantis=true,repo=${BASE_REPO_NAME:-$REPO_NAME},workspace=${WORKSPACE:-default}"
+        if [ -n "$ATLANTIS_TERRAFORM_TARGET" ]; then
           TAGS="$TAGS,target=$ATLANTIS_TERRAFORM_TARGET"
         fi
         
-        # Submit to Overmind
-        overmind changes submit-plan tfplan.json \
-          --ticket-link "$PULL_REQUEST_URL" \
-          --tags "$TAGS"
+        # Convert plan to JSON (CLI requires a file, not stdin)
+        terraform show -json "$PLANFILE" > .overmind-plan.json
         
-        # Post results
-        overmind changes get-change --format markdown | \
-          gh pr comment $PULL_NUM --body-file -
+        # Submit to Overmind and capture output
+        OUTPUT=$(overmind changes submit-plan .overmind-plan.json \
+          --ticket-link "$PULL_REQUEST_URL" \
+          --tags "$TAGS" \
+          2>&1)
+        
+        # Clean up temp file
+        rm -f .overmind-plan.json
+        
+        # Extract the clean URL (CLI prints it on its own line)
+        CHANGE_URL=$(echo "$OUTPUT" | grep '^https://' | tail -1)
+        
+        if [ -n "$CHANGE_URL" ]; then
+          echo "✅ Plan submitted to Overmind"
+          echo "View at: $CHANGE_URL"
+          
+          # Extract UUID for lifecycle tracking
+          CHANGE_ID=$(echo "$CHANGE_URL" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+          if [ -n "$CHANGE_ID" ]; then
+            echo "$CHANGE_ID" > .overmind-change-id
+          fi
+        else
+          echo "⚠️  Warning: Overmind submission may have failed"
+        fi

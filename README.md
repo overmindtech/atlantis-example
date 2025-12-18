@@ -19,6 +19,7 @@ This integration adds automated blast radius analysis and complete lifecycle tra
 
 - Atlantis server (self-hosted or cloud)
 - Overmind account ([sign up](https://app.overmind.tech))
+- Overmind CLI installed on Atlantis server
 - Terraform 0.12 or later
 
 ### Setup
@@ -30,10 +31,6 @@ This integration adds automated blast radius analysis and complete lifecycle tra
    ```bash
    # Copy atlantis.yaml to your repository root
    cp atlantis.yaml /path/to/your/repo/
-   
-   # Copy the integration script
-   cp scripts/overmind-integration.sh /path/to/your/repo/scripts/
-   chmod +x /path/to/your/repo/scripts/overmind-integration.sh
    ```
 
 3. **Set the environment variable** on your Atlantis server:
@@ -56,11 +53,22 @@ Test the integration locally before deploying:
 # Set your API key
 export OVM_API_KEY="your-overmind-api-key"
 
-# Run the quick test
+# Quick test - just submits a plan
 ./quick-test.sh
+
+# Full lifecycle test - simulates complete Atlantis workflow
+./full-lifecycle-test.sh
 ```
 
-This will create a Terraform plan and submit it to Overmind for analysis.
+The **quick test** creates a Terraform plan and submits it to Overmind.
+
+The **full lifecycle test** simulates the complete Atlantis workflow:
+1. `terraform init` + `terraform plan`
+2. `overmind submit-plan` - creates change
+3. `overmind start-change` - marks as running
+4. `terraform apply` - applies changes
+5. `overmind end-change` - marks as complete
+6. `overmind get-change` - retrieves summary
 
 ## How It Works
 
@@ -75,7 +83,7 @@ Atlantis executes Terraform plan
               ↓
 Plan submitted to Overmind (submit-plan)
               ↓
-Change ID saved for apply phase
+Change URL returned, UUID extracted and saved
               ↓
 Risk analysis available in Overmind dashboard
               ↓
@@ -94,10 +102,12 @@ The integration provides full lifecycle tracking of infrastructure changes:
 
 **Plan Phase:**
 1. Executes `terraform plan`
-2. Converts plan to JSON format
-3. Submits to Overmind via `submit-plan`
-4. Saves the Change ID to `.overmind-change-id` file
-5. Links to PR and adds repository tags
+2. Converts plan to JSON file (CLI requires a file, not stdin)
+3. Submits JSON file to Overmind via `submit-plan`
+4. Captures the change URL from stdout (e.g., `https://app.overmind.tech/changes/{uuid}/blast-radius`)
+5. Extracts the UUID and saves it to `.overmind-change-id` file
+6. Tags the change with repository and workspace info
+7. Cleans up temporary JSON file
 
 **Apply Phase:**
 1. Reads saved Change ID from `.overmind-change-id`
@@ -106,6 +116,8 @@ The integration provides full lifecycle tracking of infrastructure changes:
 4. Calls `end-change` to mark completion
 5. Retrieves final change summary
 6. Cleans up temporary files
+
+> **Note:** The CLI outputs the change URL to stdout. It does not automatically post comments to PRs - view analysis in the Overmind dashboard or check Atlantis logs for the change URL.
 
 ## Configuration
 
@@ -123,31 +135,43 @@ workflows:
       - init
       - plan
       - run: |
-          # Submit plan and save Change ID
-          terraform show -json $PLANFILE | \
-          overmind changes submit-plan - \
+          # Convert plan to JSON (CLI requires a file, not stdin)
+          terraform show -json $PLANFILE > .overmind-plan.json
+          
+          # Submit and capture the change URL from output
+          CHANGE_URL=$(overmind changes submit-plan .overmind-plan.json \
             --ticket-link "$PULL_REQUEST_URL" \
             --tags "atlantis=true,repo=$BASE_REPO_NAME" \
-            --format json > .overmind-response.json
+            2>&1 | grep -oE 'https://[^ ]+' | head -1)
           
-          CHANGE_ID=$(cat .overmind-response.json | grep -o '"uuid":"[^"]*"' | head -1 | cut -d'"' -f4)
-          echo "$CHANGE_ID" > .overmind-change-id
+          rm -f .overmind-plan.json
+          
+          # Extract UUID from the URL (format: .../changes/{uuid}/blast-radius)
+          CHANGE_ID=$(echo "$CHANGE_URL" | grep -oE '[0-9a-f-]{36}')
+          
+          if [ -n "$CHANGE_ID" ]; then
+            echo "$CHANGE_ID" > .overmind-change-id
+            echo "View at: $CHANGE_URL"
+          fi
     
     apply:
       steps:
       - run: |
-          # Mark change as starting
-          CHANGE_ID=$(cat .overmind-change-id)
-          overmind changes start-change --uuid "$CHANGE_ID"
+          if [ -f .overmind-change-id ]; then
+            CHANGE_ID=$(cat .overmind-change-id)
+            overmind changes start-change --uuid "$CHANGE_ID" || true
+          fi
       - apply
       - run: |
-          # Mark change as complete
-          CHANGE_ID=$(cat .overmind-change-id)
-          overmind changes end-change --uuid "$CHANGE_ID"
-          overmind changes get-change --uuid "$CHANGE_ID" --format markdown
+          if [ -f .overmind-change-id ]; then
+            CHANGE_ID=$(cat .overmind-change-id)
+            overmind changes end-change --uuid "$CHANGE_ID" || true
+            overmind changes get-change --uuid "$CHANGE_ID" --format markdown || true
+            rm -f .overmind-change-id
+          fi
 ```
 
-The workflow saves the Change ID during `plan` to a file (`.overmind-change-id`), which is then used during `apply` to track the complete lifecycle.
+The workflow saves the plan to a JSON file (required by the CLI), submits it, captures the change URL from the output, and extracts the UUID for the apply phase.
 
 **Fallback Hook (for repositories without custom workflows):**
 
@@ -158,9 +182,10 @@ repos:
     - run: |
         # Simple post-plan submission for basic integration
         if [ "$COMMAND_NAME" = "plan" ]; then
-          terraform show -json "$PLANFILE" | \
-          overmind changes submit-plan - \
+          terraform show -json "$PLANFILE" > .overmind-plan.json
+          overmind changes submit-plan .overmind-plan.json \
             --ticket-link "$PULL_REQUEST_URL"
+          rm -f .overmind-plan.json
         fi
 ```
 
@@ -176,6 +201,25 @@ repos:
 ```
 
 Place `scripts/overmind-integration.sh` on your Atlantis server and reference it in your server configuration.
+
+## Valid CLI Flags
+
+### `submit-plan` Command
+
+| Flag | Description |
+|------|-------------|
+| `--ticket-link` | URL to the associated ticket/PR |
+| `--tags` | Comma-separated key=value pairs (e.g., `repo=myrepo,env=prod`) |
+| `--title` | Title for the change |
+| `--description` | Description of the change |
+| `--blast-radius-link-depth` | Depth for blast radius link analysis |
+| `--blast-radius-max-items` | Maximum items in blast radius |
+| `--blast-radius-max-time` | Maximum time for blast radius calculation |
+
+> **Note:** 
+> - `--format` and `--labels` flags are **not available** on `submit-plan`
+> - The CLI requires a **file path** (not stdin) - piping with `-` is not supported
+> - The change URL is printed to stdout on its own line
 
 ## Features
 
@@ -211,6 +255,7 @@ These variables are automatically provided by Atlantis:
 - `BASE_REPO_OWNER` - Repository owner
 - `PULL_NUM` - Pull request number
 - `WORKSPACE` - Terraform workspace name
+- `COMMAND_NAME` - The Atlantis command being run (plan, apply, etc.)
 
 ## Targeted Plans
 
@@ -253,9 +298,9 @@ overmind --version
 
 ### No Analysis Appearing
 
-The integration submits plans to Overmind but doesn't post comments to PRs by default. View analysis at:
+The CLI outputs the change URL to stdout but doesn't automatically post comments to PRs. View analysis at:
 - [Overmind Dashboard](https://app.overmind.tech)
-- Use the change link from Atlantis logs
+- Check Atlantis logs for the change URL
 
 ### Apply Fails with "Change ID not found"
 
@@ -268,6 +313,19 @@ This occurs when the `.overmind-change-id` file is missing:
 2. Then run `atlantis apply`
 
 **Prevention:** Ensure you're using the same workspace for plan and apply
+
+### Could Not Extract Change ID
+
+If you see "Could not extract Change ID from URL":
+
+**Check:**
+- The `submit-plan` command completed successfully
+- The URL format matches expected pattern (contains a UUID)
+
+**Common Issues:**
+- Network connectivity to Overmind API
+- Invalid API key
+- Empty plan (no changes)
 
 ### Change Not Marked as Complete
 
@@ -310,7 +368,8 @@ See `docker-compose.yml` for configuration details.
 | `atlantis-server.yaml` | Example server-side configuration |
 | `scripts/overmind-integration.sh` | Reusable integration hook script |
 | `docker-compose.yml` | Docker setup for local testing |
-| `quick-test.sh` | Local testing script |
+| `quick-test.sh` | Quick plan submission test |
+| `full-lifecycle-test.sh` | Full lifecycle test (plan → apply with all Overmind steps) |
 | `main.tf` | Example Terraform configuration |
 
 ## Security Considerations
